@@ -53,7 +53,11 @@ jobs:
           mkdir -p dist
           gh release download "${{ steps.tag.outputs.tag }}" -R "${{ github.repository }}" -D dist --clobber || true
           # 只保留要分发的文件（排除 blockmap/源映射等）
-          find dist -maxdepth 1 -type f ! -name '*.blockmap' ! -name '*.yml' -delete 2>/dev/null || true
+          # 只删**确实不该分发**的（差量更新素材 / 源映射），安装包与 yml 全部保留。
+          # 2026-12-13 修：原来写成 `! -name '*.blockmap' ! -name '*.yml' -delete` ✗ ——
+          # 意思是「不是 blockmap 也不是 yml 的都删」，把**安装包全删了** ✗，
+          # 于是只传了 3 个 yml、冒烟拿不到 dmg/deb 而失败。现在只删 blockmap/map。
+          find dist -maxdepth 1 -type f \( -name '*.blockmap' -o -name '*.map' \) -delete 2>/dev/null || true
           echo "安装包：$(ls dist | wc -l)"; du -sh dist || true
 
       - name: 上传到对象存储（逐个文件，带重试）
