@@ -545,5 +545,22 @@ await testAsync('★ Linux/deb 不能是更新死路：update-available 必须�
   assert.ok(/return installFromSite\(r\.latest, cur\)/.test(code), '手动「检查更新」也应复用同一实现');
 });
 
+
+await testAsync('★ installFromSite：mj 必须是函数级变量（v0.1.42 真机 update 崩溃回归）', async () => {
+  // 真实事故：我在 C-3 接线时把 `mj` 写在了第一个 try 块里（const），
+  // 第二个 try 块引用它 → 用户点更新 → 弹「下载失败，原因：mj is not defined」✗。
+  // 这条断言把「mj 声明必须在任何 mj 使用之前、且不在某个块内」钉住。
+  const src = fs.readFileSync(path.join(UI_DIR, 'desktop', 'main.js'), 'utf8');
+  const m = src.indexOf('async function installFromSite(');
+  assert.ok(m > 0, 'installFromSite 未找到');
+  const body = src.slice(m, m + 6000);
+  const decl = body.indexOf('let mj = null');
+  const firstUse = body.search(/mj\?\.files/);
+  assert.ok(decl > 0, 'installFromSite 内必须有 `let mj = null`（函数级声明）');
+  assert.ok(firstUse > decl, '`mj` 的声明必须在使用之前');
+  // 反例：不能写成 `const mj = await ...`（那是块级、第二个 try 拿不到）
+  assert.ok(!/const\s+mj\s*=/.test(body), '不能用 const 声明 mj（块级作用域 → 第二个 try 引用会崩）');
+});
+
 console.log(`\n结果：通过 ${passed}，失败 ${failed}`);
 process.exit(failed ? 1 : 0);
