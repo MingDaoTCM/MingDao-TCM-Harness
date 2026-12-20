@@ -98,8 +98,8 @@ for (const g of list) {
     const picked = [...new Set([...badLines, ...lines.slice(-4)])].slice(-12);
     const why = picked.join('\n      ') || `exit ${r.status}`;
     failures.push(`${g.id}：${why}`);
-    }
     console.log(`  ✗ ${g.name}  [${g.id}]\n      ${why}`);
+    }
   }
 }
 

@@ -19,6 +19,7 @@
 //   - ctx.readJson / ctx.writeJsonAtomic / ctx.audit / ctx.storage **均未实现**，
 //     文件 IO 一律用 node:fs（官方参考实现 packs/example-hello 亦如此）；
 //   - permissions 目前只是**声明**，内核不据此强制 → 本文件的 fs 访问靠路径白名单自律。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -256,8 +257,9 @@ function acquireRegistryLock(lock, { timeoutMs = 8000, staleMs = 10000 } = {}) {
   for (;;) {
     try {
       const fd = fs.openSync(lock, 'wx');
-      try { fs.writeFileSync(fd, `${process.pid}\n`); } finally { fs.closeSync(fd); }
-      try { return fs.statSync(lock).ino; } catch { return 0; } // 拿不到 ino 就退化到无条件释放
+      const token = crypto.randomBytes(8).toString('hex');
+      try { fs.writeFileSync(fd, `${process.pid}\n${token}\n`); } finally { fs.closeSync(fd); }
+      return token;   // H-2/B-007：用随机令牌判定所有权（inode 会被复用 ✗）
     } catch (e) {
       if (e?.code !== 'EEXIST') throw e;
       try {
@@ -274,17 +276,20 @@ function acquireRegistryLock(lock, { timeoutMs = 8000, staleMs = 10000 } = {}) {
  * 释放锁（H-2）：只有这把锁还是自己拿的那把才删。
  * 否则说明持有的锁已超时被别的进程强拆重建 —— 删了就会毁掉别人的锁 → 双进程并发写。
  */
-function releaseRegistryLock(lock, myIno) {
+function releaseRegistryLock(lock, myToken) {
   try {
-    if (myIno && fs.statSync(lock).ino !== myIno) return;
+    if (myToken) {
+      const cur = fs.readFileSync(lock, 'utf8');
+      if (!cur.includes(myToken)) return;   // 内容不是自己的 → 绝不删（H-2）
+    }
     fs.unlinkSync(lock);
   } catch { /* 已被删或读不到 */ }
 }
 
 export function withRegistryLock(home, fn, opts = {}) {
   const lock = `${registryFile(home)}.lock`;
-  const ino = acquireRegistryLock(lock, opts);
-  try { return fn(); } finally { releaseRegistryLock(lock, ino); }
+  const owner = acquireRegistryLock(lock, opts);
+  try { return fn(); } finally { releaseRegistryLock(lock, owner); }
 }
 
 /**
@@ -294,8 +299,8 @@ export function withRegistryLock(home, fn, opts = {}) {
  */
 export async function withRegistryLockAsync(home, fn, opts = {}) {
   const lock = `${registryFile(home)}.lock`;
-  const ino = acquireRegistryLock(lock, opts);
-  try { return await fn(); } finally { releaseRegistryLock(lock, ino); }
+  const owner = acquireRegistryLock(lock, opts);
+  try { return await fn(); } finally { releaseRegistryLock(lock, owner); }
 }
 
 export function updatePatient(home, id, patch = {}) {

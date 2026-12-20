@@ -1,0 +1,82 @@
+
+[1] 纯函数行为
+  ✓ matchPatient：病历号精确命中
+  ✓ matchPatient：同名多命中返回 ambiguous，不静默挑一个
+  ✓ matchPatient：姓名 + 出生年可收窄到唯一
+  ✓ missingFields：空串与「未提及」都算缺
+  ✓ visitLabel：初诊/二诊/十一诊
+  ✓ daysSince：无效输入返回 null 而不抛错
+  ✓ followupStatus：超期 / 临期 / 正常 / 未就诊 的边界逐天钉住
+  ✓ followupStatus 与阈值常量同源（不允许第二处再写一遍天数比较）
+  ✓ ★ 字段契约：中文标签与 ALL_FIELDS 一一对应（增删字段必须同步）
+  ✓ ★ 辨证字段契约：DIAGNOSIS_CN 与 DIAGNOSIS_FIELDS 一一对应，且与症状侧绝不重叠
+  ✓ ★ 渲染块覆盖全部字段，且不含旧十问字段名（复诊失真回归）
+  ✓ 渲染块：缺失值一律「未提及」，绝不编造、不泄 undefined
+  ✓ 渲染块：空/未定义快照不抛错（调用方按「无上次病历」处理）
+
+[2] 工具契约
+  ✓ 六个工具齐备且声明了正确读写属性
+  ✓ intake_collect 的 schema 要求 patientId（模型侧第一道）
+  ✓ diagnosis_record 的 schema 要求 patientId（辨证也要防串病历）
+  ✓ 缺少 patientId 时工具自身也拒绝（约束之外的第二层）
+  ✓ 提示词段非空且含三条红线关键词
+
+[3] 红线约束
+  ✓ 三条红线都已声明
+  ✓ completeness 只覆盖两项必填：主诉 + 现病史
+
+[4] 真实引擎阻断验证（内核：/home/YouLi/AI/DeepSeek-harness-Space/MingDao-Harness）
+  ✓ 引擎编译后无非法条目（pattern 写错会被装载期拦下）
+  ✓ 红线一 · 缺 patientId 的写操作被 PreToolUse 阻断
+  ✓ 红线一 · 带 patientId 时放行（约束只拦该拦的）
+  ✓ 红线二 · 必填缺项的结果被 PostToolUse 拒绝
+  ✓ 红线二 · 十项齐全的结果放行
+  ✓ 红线三 · **结论性**表述被命中（action=warn：提示并记审计，不替换正文）
+  ✓ 红线三 · 「治疗有效」「已治愈」被命中
+  ✓ 红线三 · ★ 事实转述放行（「自述服药后好转」不该被拦——它是事实，不是结论）
+  ✓ 红线三 · 纯事实输出放行
+  ✓ 红线三 · 既往确诊事实不被误伤（「确诊为」刻意不在 pattern 内）
+
+[5] 工具功能（临时 home + 桩 llm）
+  ✓ patient_lookup：空库里的一手资料 → new（不建人）
+  ✓ ★ patient_lookup 结果为 new 时必须写明下一步（register → intake_collect）
+  ✓ intake_collect：病历号不存在 → 拒绝落盘
+  ✓ patient_register：登记新患者并分配病历号 P001
+  ✓ patient_register：同名已存在 → 拒绝重复登记（避免混病历）
+  ✓ intake_collect：必填缺项 → 不落盘（半份病历比没有更危险）
+  ✓ intake_collect：必填齐全 → 落盘 + 注册表更新 + source 标记
+  ✓ diagnosis_record：辨证原样落盘进最近快照（不经模型，只记录不生成）
+  ✓ diagnosis_record：分批补录合并，不覆盖已有辨证（空字段跳过）
+  ✓ diagnosis_record：无 patientId / 病历号不存在 → 拒绝（防串病历第二层）
+  ✓ patient_lookup：已有患者 → found，且给出本次为第 2 次就诊
+  ✓ ★ patient_lookup：交出渲染好的 lastVisitText（现病史+四诊必须在内，provider 直接转发）
+  ✓ visit_compare：只有一次就诊 → 明确说明无法对比
+  ✓ 完整复诊：落盘第二份 → 四态对比 → 注册表 visits=2
+  ✓ followup_board：看板列出患者与就诊次数
+  ✓ followup_board：单患者随访带出趋势/预警/话术
+  ✓ 同名多命中：patient_lookup 返回候选列表、不替你挑一个
+  ✓ 工具报错不抛异常（AI SDK 的容错约定）
+
+[6] 错误路径与降级（独立临时 home）
+  ✓ 注册表根本不存在 → 正常（全新 home 应从 P001 开始）
+  ✓ ★ 注册表 JSON 损坏 → 拒绝操作，绝不静默从 P001 重新发号
+  ✓ ★ 注册表损坏时只读工具同样拒绝（不把「读不出来」伪装成「没有患者」）
+  ✓ 注册表结构不符（patients 不是对象）→ 拒绝
+  ✓ ★ 独立兜底：nextId 被改小、盘上已有 P001 → 跳过 P001 而不是复用
+  ✓ ctx.llm 不可用 → 明确报错且不落盘（不假装成功）
+  ✓ 模型返回非 JSON → 明确报错且不落盘
+  ✓ 缺项补齐后可正常落盘（不因一次缺项就永久卡死）
+  ✓ 可选字段（舌象/脉象）：采集到就落盘，缺了**不影响**落盘
+  ✓ completeness 红线只看两项必填，不因可选字段缺失而拒绝
+  ✓ ★ updatePatient：只动基本信息，病历与就诊记录一律不碰
+  ✓ ★ deletePatient：必须显式确认，且**连带删掉病历目录**（不留无主病历）
+
+[7] 跨进程锁（H-1/H-2，审计 v0.1.42）
+  ✓ withRegistryLock：正常路径 fn 执行后锁被释放
+  ✓ withRegistryLock：陈旧锁（超 staleMs）被强拆并成功接管
+  ✗ ★ withRegistryLock：释放前验证所有权，不误删别人的新锁（H-2 回归）
+      H-2 回归：锁被强拆重建后，旧持有者 finally 不得误删新锁
+  ✓ withRegistryLockAsync：跨 await 持锁且正确释放
+  ✓ ★ withRegistryLock：锁被占且未超 stale 时，超时抛错（不绕过、不静默）
+
+结果：通过 64，失败 1

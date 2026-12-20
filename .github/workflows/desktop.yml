@@ -18,11 +18,6 @@ on:
 permissions:
   contents: write # 发 Release 需要
 
-# 2026-11-21：pack.test 在 CI **确定失败**、本机 Node20/24 连跑 30 次全绿 →
-# CI 环境特有问题，短期查不出（B-007）。这里**显式跳过**并在 preflight 输出里广播，
-# 不伪装成全绿。修好后删掉这一段。
-env:
-  PREFLIGHT_SKIP_GATES: pack
 
 jobs:
   # ── 发版前审计：**不过就不构建** ───────────────────────────────────────────
