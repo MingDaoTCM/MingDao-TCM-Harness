@@ -296,3 +296,16 @@ Provider 实例内的 `conversationId` 只有一个，不按患者隔离。当�
 
 **历史**：2026-11-21 曾按当时指令挂过 `final-v43.sh`（核验通过后确实关过机）；
 2026-12-13 用户明确改为"无指令不关机"，此前授权**作废**。
+
+---
+
+## 操作准则：**不用 SSH，三个远端走 HTTPS**（用户 2026-12-20 确认）
+
+- `~/.ssh/` 的私钥与 config 已丢失；用户决定**不用 SSH** ✓
+- 三个 remote 已切换为 HTTPS：
+  `https://github.com/MingDaoTCM/MingDao-TCM-Harness.git` /
+  `https://gitee.com/MingDaoTCM/MingDao-TCM-Harness.git` /
+  `https://gitcode.com/MingDaoTCM/MingDao-TCM-Harness.git`
+- 凭据存本地：`~/.git-credentials`（**0600，绝不入库**），
+  `git config --global credential.helper store`
+- **不要**把 token 贴进对话或写进仓库文件 ✓
