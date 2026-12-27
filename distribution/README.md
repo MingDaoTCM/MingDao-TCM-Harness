@@ -11,19 +11,30 @@
 
 ## 实测状态（2026-11-07）
 
-| 组件 | 状态 |
+| 组件 | 状态（2026-12-27 更新）|
 | --- | --- |
 | OSS 客户端 | ✅ put/head/get/ls 往返通过 |
-| OSS 内容 | ✅ v0.1.39 的 7 个安装包 + 3 个 yml（从香港机走**内网端点**上传）|
+| OSS 内容 | ✅ 由 CI 自动灌入（MirrorSync workflow_run），最新 v0.1.47 |
 | 深圳镜像 | ✅ `https://mingdaotcm.southdns.com/` 200；`/downloads/*.deb` → **302 → OSS → 206 真实字节** |
 | 香港源站 302 | ✅ `/downloads/*.deb` → 302；`latest.yml` / `*.zip` 仍 200 本地 |
-| CI 直传 OSS | ⏳ **未做**（需把 AK/SK 加进 GitHub Secrets）|
-| 页面就近选择 | ⏳ **未做**（手册 §3.5）|
+| CI 直传 OSS | ✅ 已做（4 条 `OSS_*` Secrets 已配）|
+| 页面就近选择 | ✅ 已做（静态就近 + `?mirror=1/0` 覆盖）|
+
+## 香港证书续期（2026-12-27 踩坑记录）
+
+acme.sh 续期 tcm.mingdao.ai 的配置**必须**与当前 `/opt/web` 布局一致：
+
+- `Le_Webroot` = `/opt/web/openresty/root`（容器内 `/usr/share/nginx/html`）
+- `Le_RealKeyPath` / `Le_RealFullChainPath` = `/opt/web/openresty/conf/ssl/tcm.mingdao.ai.{key,crt}`
+- `Le_ReloadCmd` = `docker exec openresty-standalone /usr/local/openresty/nginx/sbin/nginx -s reload`
+
+踩过的坑：服务器 2026-11 从 `/opt/1panel` 布局迁到 `/opt/web` 后，acme.sh 配置里仍是旧路径 →
+webroot 验证 404、证书安装目录不存在 → 证书 12-22 过期未被发现，v0.1.47 的 publish
+在最后的 `curl /api/latest` 校验退出码 60。已修并续期（到期 2027-03-27）。
+
+**改服务器目录结构时必须同步改 acme.sh 配置**；建议加一个到期告警/监控。
 
 ## 待办
 
-1. **CI 直传 OSS**：把 `oss.env` 的 4 个值加进 GitHub Secrets，workflow 里加一步
-   `node scripts/oss-sync.mjs put`。当前是**手工**从香港机灌 OSS（内网端点 18MB/s）。
-2. **页面就近选择**：页面加载时实测 `tcm.mingdao.ai` 与 `mingdaotcm.southdns.com`
-   两条链路，谁快用谁（手册 §3.5，不显示任何提示文字）。
-3. **轮换 OSS AK/SK**：这对凭据曾出现在对话记录里。
+1. **轮换曾出现在对话里的凭据**（OSS AK/SK、平台 token）。
+2. **证书到期告警**：目前只有 acme.sh cron 自动续期，失败时无人知道（这次就是过期 5 天才发现）。
