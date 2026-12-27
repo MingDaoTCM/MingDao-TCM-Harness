@@ -410,8 +410,12 @@ console.log('\n[5] 凭据存储');
 await testAsync('auth.json 是 0600 且**不含明文密码**', () => {
   const p = path.join(DATA, 'auth.json');
   const txt = fs.readFileSync(p, 'utf8');
-  const mode = fs.statSync(p).mode & 0o777;
-  assert.equal(mode, 0o600, `auth.json 权限应为 600，实际 ${mode.toString(8)}`);
+  // Windows 的 NTFS 不保留 POSIX 权限位：stat.mode 会报 0666 之类，不代表文件"对其他用户可读"。
+  // 权限断言只在 POSIX（Linux/macOS）上做；Windows 上仍检查不含明文密码、结构完整。
+  if (process.platform !== 'win32') {
+    const mode = fs.statSync(p).mode & 0o777;
+    assert.equal(mode, 0o600, `auth.json 权限应为 600，实际 ${mode.toString(8)}`);
+  }
   for (const pw of [INIT_PW, 'admin-pw-A', 'new-site-pw-9', 'new-site-pw-10']) {
     assert.ok(!txt.includes(pw), `auth.json 里不该出现明文密码 ${pw}`);
   }
