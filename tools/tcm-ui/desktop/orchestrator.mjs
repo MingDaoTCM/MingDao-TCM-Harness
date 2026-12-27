@@ -8,6 +8,7 @@
 // 与内核自带 desktop/ 的关系：**同源不同壳**。内核桌面版打开的是内核 WebUI；
 // 这里打开的是本项目的问诊台（带患者名册/随访提醒的那个独立前端）。
 import crypto from 'node:crypto';
+import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -412,4 +413,185 @@ export async function startApp(opts = {}) {
     uiPort: ui.port,
     close: async () => { await ui.close(); },
   };
+}
+
+/**
+ * 下载安装包（纯 Node，可测；Electron 壳只注入下载目录、进度与对话框）。
+ *
+ * 为什么从 main.js 抽出来：原实现整个埋在有 `electron` 导入的壳里，Node 测试**跑不了**，
+ * 只能靠正则 grep 源码"看起来调用了" —— 2026-11 的 `mj is not defined` 事故就是这样
+ * 在真机炸、测试全绿。现在这里是真能执行的代码，测试会**真的**走一遍下载 + sha256 校验。
+ *
+ * @param {{url:string, name:string, dir:string, onProgress?:(pct:number)=>void, expectedSha256?:string, httpsGet?:Function}} o
+ * @returns {Promise<string>} 落盘路径
+ */
+export function downloadInstallerFile({ url, name, dir, onProgress, expectedSha256, httpsGet = https.get }) {
+  return new Promise((resolve, reject) => {
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 交给 createWriteStream 报错 */ }
+    // M-2：name 来自站点清单，basename 挡 `../` 逃逸，再剥掉白名单外的字符。
+    const safeName = path.basename(String(name || '')).replace(/[^\w.\u4e00-\u9fa5-]/g, '');
+    if (!safeName) { reject(new Error('安装包文件名非法，拒绝下载')); return; }
+    const dest = path.join(dir, safeName);
+    const file = fs.createWriteStream(dest);
+    let settled = false;
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      try { file.destroy(); } catch { /* 忽略 */ }
+      try { fs.unlinkSync(dest); } catch { /* 忽略 */ }
+      reject(e);
+    };
+    file.on('error', fail);
+    const get = (u, depth = 0) => {
+      if (depth > 5) { fail(new Error('重定向过多')); return; }
+      // M-2：强制 https —— 明文 http 可被 MITM 无限重放/篡改；sha256 兜底的是内容完整性，不是传输。
+      if (!String(u).startsWith('https:')) { fail(new Error('拒绝非 https 的下载地址：' + u)); return; }
+      const req = httpsGet(u, { headers: { 'User-Agent': 'MingDaoTCM-Desktop' } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          get(new URL(res.headers.location, u).toString(), depth + 1);
+          return;
+        }
+        if (res.statusCode !== 200) { res.resume(); fail(new Error('HTTP ' + res.statusCode)); return; }
+        const total = Number(res.headers['content-length'] || 0);
+        let got = 0;
+        res.on('data', (c) => {
+          got += c.length;
+          if (total && onProgress) onProgress(Math.floor((got / total) * 100));
+        });
+        res.pipe(file);
+        file.on('finish', () => file.close(() => {
+          if (settled) return;
+          try {
+            // C-3：下载完先校验 sha256 再交给安装程序；清单没给 sha256 就拒绝（fail-closed）。
+            const want = String(expectedSha256 || '').trim().toLowerCase();
+            if (!want) {
+              try { fs.unlinkSync(dest); } catch { /* 忽略 */ }
+              settled = true;
+              reject(new Error('清单未提供 sha256，拒绝安装（fail-closed）'));
+              return;
+            }
+            const gotHash = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
+            if (gotHash !== want) {
+              try { fs.unlinkSync(dest); } catch { /* 忽略 */ }
+              settled = true;
+              reject(new Error(`安装包校验失败：期望 ${want.slice(0, 16)}…，实际 ${gotHash.slice(0, 16)}…（已删除，未执行）`));
+              return;
+            }
+            console.log('[update] sha256 校验通过 ' + gotHash.slice(0, 16) + '…');
+            settled = true;
+            resolve(dest);
+          } catch (e) { fail(e); }
+        }));
+      });
+      req.on('error', fail);
+      req.setTimeout(30000, () => req.destroy(new Error('下载超时')));
+    };
+    get(url);
+  });
+}
+
+/** 按平台给一句"下一步怎么做"——安装方式各平台不同，含糊其辞等于没帮上忙 */
+export function installHint(dest, platform = process.platform) {
+  if (platform === 'darwin') return `已下载到：\n${dest}\n\n将打开 dmg，把「明道中医」拖进「应用程序」覆盖旧版即可。`;
+  if (platform === 'win32') return `已下载到：\n${dest}\n\n将启动安装程序，按提示完成后重启应用。`;
+  return `已下载到：\n${dest}\n\n${dest.endsWith('.deb') ? '安装：sudo dpkg -i ' + dest : '赋予执行权限后运行：chmod +x ' + dest}`;
+}
+
+/**
+ * 站点兜底更新流程（纯 Node，可测）：取清单 → 挑包 → 下载 → sha256 校验 → 提示 + 打开安装包。
+ *
+ * 所有 Electron 依赖（对话框、打开文件、任务栏进度、下载目录）都由调用方注入，
+ * 所以测试能用**真实本地 HTTPS 服务器**跑完整流程，而不是 grep 源码。
+ *
+ * @param {{
+ *   siteUrl:string, latest:string, cur?:string,
+ *   platform?:string, arch?:string, appImage?:boolean,
+ *   downloadsDir:string, fetchImpl?:Function, httpsGet?:Function,
+ *   showBox?:(opts:any)=>Promise<any>, openExternal?:(url:string)=>void,
+ *   shell?:{openPath:(dest:string)=>Promise<string>}, setProgressBar?:(p:number)=>void,
+ * }} o
+ * @returns {Promise<{ok:boolean, dest?:string, action?:string, reason?:string, error?:string}>} 永不抛错
+ */
+export async function installFromSiteFlow(o) {
+  const {
+    siteUrl, latest,
+    platform = process.platform,
+    arch = process.arch,
+    appImage = false,
+    fetchImpl = fetch,
+    httpsGet = https.get,
+    downloadsDir,
+    showBox,
+    openExternal,
+    shell,
+    setProgressBar,
+  } = o || {};
+  const site = String(siteUrl || '').replace(/\/+$/, '');
+  const progress = (p) => { try { if (setProgressBar) setProgressBar(p); } catch { /* 忽略 */ } };
+  const show = async (opts) => { try { return (await showBox?.(opts)) || {}; } catch { return {}; } };
+  const open = (url) => { try { if (openExternal) openExternal(url); } catch { /* 忽略 */ } };
+
+  let name = '';
+  // S-1（审计 v0.1.42）：`mj` 必须是**函数级**变量，不能是第一个 try 块里的 `const`。
+  // 否则第二个 try 块引用它 → ReferenceError: mj is not defined → 更新功能在真机崩溃。
+  let mj = null;
+  try {
+    const mres = await fetchImpl(`${site}/api/downloads`, { cache: 'no-store' });
+    mj = await mres.json();
+    name = pickArtifact(mj?.files || [], platform, arch, { appImage });
+  } catch (e) { console.warn('[update] 取清单失败：' + (e?.message || e)); }
+  if (!name) {
+    const x = await show({
+      type: 'warning', title: '检查更新',
+      message: `站点上找不到适配本机（${platform}/${arch}）的安装包`,
+      detail: `可以手动打开下载页选择：${site}/`,
+      buttons: ['打开下载页', '知道了'], defaultId: 0, cancelId: 1,
+    });
+    if (x?.response === 0) open(`${site}/`);
+    return { ok: false, reason: 'no-artifact' };
+  }
+  try {
+    progress(0.01);
+    // C-3：把清单里该文件的 sha256 一起传下去，下载完先校验再交给安装程序。
+    const expectSha = pickSha256(mj?.files, name);
+    const dest = await downloadInstallerFile({
+      url: `${site}/downloads/${encodeURIComponent(name)}`, name, dir: downloadsDir,
+      onProgress: (pct) => progress(pct / 100), expectedSha256: expectSha, httpsGet,
+    });
+    progress(-1);
+    await show({ type: 'info', title: '更新已下载', message: `v${latest} 已下载完成`, detail: installHint(dest, platform) });
+    // Linux/deb：deb 形态无法免密码自动更新（装到 /opt 要提权），明确引导换成 AppImage。
+    if (platform === 'linux' && /\.deb$/i.test(dest)) {
+      const x = await show({
+        type: 'info', title: '更新已就绪（deb 形态）',
+        message: `v${latest} 已下载，但 deb 安装包需要系统权限才能装`,
+        detail: [
+          'deb 形态无法做到「下载后重启即更新、无需密码」——安装到 /opt 必须提权，这是安装形态决定的。',
+          '',
+          '上游 MingDao Harness 桌面版的做法相同：deb 只提示到官网下载。',
+          '',
+          '免密码自动更新的唯一形态是 AppImage：应用放在你自己的目录里，更新时就地替换，重启即新版。',
+          '建议现在换成 AppImage（只需换这一次），之后的更新都不再需要密码。',
+        ].join('\n'),
+        buttons: ['下载 AppImage', '打开 deb 安装包', '稍后'], defaultId: 0, cancelId: 2,
+      });
+      if (x?.response === 0) open(`${site}/`);
+      else if (x?.response === 1) { try { await shell?.openPath?.(dest); } catch { /* 忽略 */ } }
+      return { ok: true, dest, action: 'deb' };
+    }
+    const err = await shell?.openPath?.(dest);
+    if (err) { console.warn('[update] 打开安装包失败：' + err); open(`${site}/`); }
+    return { ok: true, dest };
+  } catch (e) {
+    progress(-1);
+    console.warn('[update] 下载失败：' + (e?.message || e));
+    const x = await show({
+      type: 'warning', title: '检查更新', message: '下载失败',
+      detail: `原因：${e?.message || e}\n也可以手动打开下载页：${site}/`,
+      buttons: ['打开下载页', '知道了'], defaultId: 0, cancelId: 1,
+    });
+    if (x?.response === 0) open(`${site}/`);
+    return { ok: false, reason: 'download-failed', error: String(e?.message || e) };
+  }
 }

@@ -9,12 +9,17 @@
 //
 // 运行：node tools/tcm-ui/test/desktop-orchestrator.test.mjs
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   checkForUpdate,
+  downloadInstallerFile,
+  installFromSiteFlow,
+  installHint,
   installLayer,
   pickArtifact,
   pickSha256,
@@ -517,16 +522,15 @@ await testAsync('★ 前端不得把 SITE_URL（函数）当字符串插进文�
 });
 
 
-await testAsync('★ 检查更新必须真的自动下载：辅助函数要被调用，且不得再有"前往下载"', async () => {
+await testAsync('★ 更新下载流程可执行：main.js 委托 installFromSiteFlow，流程里选包 + 取 sha256 + 进度', async () => {
   const raw = fs.readFileSync(path.join(UI_DIR, 'desktop', 'main.js'), 'utf8');
-  // 剥掉行注释再判：注释里会**提到**旧文案（解释为什么要改），那不是代码里还有它
   const main = raw.replace(/^\s*\/\/.*$/gm, '');
-  // ① 曾经只写了 downloadInstaller/installHint 却没接上调用 —— 连续几个版本点检查更新仍弹"前往下载"
-  assert.ok(/downloadInstaller\(/.test(main.replace(/function downloadInstaller\(/, '')),
-    'downloadInstaller 必须被真正调用（不能只定义）');
-  assert.ok(/pickArtifact\(/.test(main.replace(/import[^;]*pickArtifact[^;]*;/, '')), 'pickArtifact 必须被调用');
-  assert.ok(/setProgressBar/.test(main), '下载应给任务栏进度');
-  // ② 旧文案必须消失：它意味着又退回了"给你个链接自己去下"
+  const orch = fs.readFileSync(path.join(UI_DIR, 'desktop', 'orchestrator.mjs'), 'utf8');
+  // 流程已从 Electron 壳抽到纯 Node 的 orchestrator（真能执行，见后面的本地 HTTPS 冒烟）
+  assert.ok(/return installFromSiteFlow\(\{/.test(main), '安装包下载必须委托给 installFromSiteFlow（不能只定义辅助函数）');
+  assert.ok(/pickArtifact\(/.test(orch.replace(/export function pickArtifact\(/, '')), '流程里必须调用 pickArtifact');
+  assert.ok(/pickSha256\(/.test(orch.replace(/export function pickSha256\(/, '')), '流程里必须调用 pickSha256');
+  assert.ok(/setProgressBar/.test(main) && /onProgress/.test(orch), '下载应给任务栏进度');
   assert.ok(!/前往下载/.test(main), '不得再出现"前往下载"（那是手动下载的老路径）');
   assert.ok(/立即下载并安装/.test(main), '应提供"立即下载并安装"');
 });
@@ -546,20 +550,240 @@ await testAsync('★ Linux/deb 不能是更新死路：update-available 必须�
 });
 
 
-await testAsync('★ installFromSite：mj 必须是函数级变量（v0.1.42 真机 update 崩溃回归）', async () => {
-  // 真实事故：我在 C-3 接线时把 `mj` 写在了第一个 try 块里（const），
-  // 第二个 try 块引用它 → 用户点更新 → 弹「下载失败，原因：mj is not defined」✗。
-  // 这条断言把「mj 声明必须在任何 mj 使用之前、且不在某个块内」钉住。
-  const src = fs.readFileSync(path.join(UI_DIR, 'desktop', 'main.js'), 'utf8');
-  const m = src.indexOf('async function installFromSite(');
-  assert.ok(m > 0, 'installFromSite 未找到');
-  const body = src.slice(m, m + 6000);
+await testAsync('★ installFromSiteFlow：mj 必须是函数级变量（v0.1.42 真机 update 崩溃回归）', async () => {
+  // 真实事故：C-3 接线时把 `mj` 写在第一个 try 块里（const），第二个 try 块引用它 →
+  // 用户点更新 → 弹「下载失败，原因：mj is not defined」✗。
+  // 流程已抽到 orchestrator（可执行），这里保留静态钉住 + 后面有真实执行测试。
+  const src = fs.readFileSync(path.join(UI_DIR, 'desktop', 'orchestrator.mjs'), 'utf8');
+  const m = src.indexOf('export async function installFromSiteFlow(');
+  assert.ok(m > 0, 'installFromSiteFlow 未找到');
+  const body = src.slice(m, m + 8000);
   const decl = body.indexOf('let mj = null');
   const firstUse = body.search(/mj\?\.files/);
-  assert.ok(decl > 0, 'installFromSite 内必须有 `let mj = null`（函数级声明）');
+  assert.ok(decl > 0, 'installFromSiteFlow 内必须有 `let mj = null`（函数级声明）');
   assert.ok(firstUse > decl, '`mj` 的声明必须在使用之前');
-  // 反例：不能写成 `const mj = await ...`（那是块级、第二个 try 拿不到）
-  assert.ok(!/const\s+mj\s*=/.test(body), '不能用 const 声明 mj（块级作用域 → 第二个 try 引用会崩）');
+  assert.ok(!/const\s+mj\s*=/.test(body), '不能用 const 声明 mj（块级作用域 → 第二个 try 拿不到）');
+});
+
+
+// ── 更新流程真实冒烟：本地 HTTPS 服务器（自签测试证书，仅测试用）──
+// 为什么要有：2026-11 用户真机点更新，报「下载失败，原因：mj is not defined」✗ ——
+// 当时所有测试都是静态 grep，没有一条真正**执行**过这条流程。
+const FIXTURES = path.join(HERE, 'fixtures');
+const TEST_KEY = fs.readFileSync(path.join(FIXTURES, 'test-key.pem'));
+const TEST_CERT = fs.readFileSync(path.join(FIXTURES, 'test-cert.pem'));
+
+const httpsGetInsecure = (u, opts, cb) => https.get(u, { ...opts, rejectUnauthorized: false }, cb);
+const fetchJsonInsecure = (u) => new Promise((resolve, reject) => {
+  https.get(u, { rejectUnauthorized: false }, (res) => {
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => {
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch { /* 留给调用方 catch */ }
+      resolve({
+        ok: res.statusCode >= 200 && res.statusCode < 300,
+        status: res.statusCode,
+        json: async () => { if (parsed === null) throw new Error('HTTP ' + res.statusCode); return parsed; },
+      });
+    });
+  }).on('error', reject);
+});
+
+async function withHttpsServer(handler, fn) {
+  const server = https.createServer({ key: TEST_KEY, cert: TEST_CERT }, handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const siteUrl = `https://127.0.0.1:${server.address().port}`;
+  try { return await fn(siteUrl); }
+  finally { await new Promise((r) => server.close(r)); }
+}
+
+function makeUpdateDeps(respond = () => ({})) {
+  const boxes = []; const opened = []; const progress = []; const openPaths = [];
+  return {
+    boxes, opened, progress, openPaths,
+    showBox: async (opts) => { boxes.push(opts); return respond(opts) || {}; },
+    openExternal: (u) => opened.push(u),
+    shell: { openPath: async (p) => { openPaths.push(p); return ''; } },
+    setProgressBar: (p) => progress.push(p),
+  };
+}
+
+await testAsync('★ installFromSiteFlow：真实 HTTPS 下载 + 302 重定向 + sha256 通过 → 打开安装包', async () => {
+  const payload = Buffer.from('fake-installer-' + 'x'.repeat(2048));
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const fileName = 'mingdao-tcm-0.1.99-x64.dmg';
+  await withHttpsServer((req, res) => {
+    if (req.url === '/api/downloads') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.1.99', files: [{ name: fileName, sha256: sha }] }));
+    } else if (req.url === `/downloads/${fileName}`) {
+      res.writeHead(302, { location: `/cdn/${fileName}` }); res.end();
+    } else if (req.url === `/cdn/${fileName}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': payload.length });
+      res.end(payload);
+    } else { res.writeHead(404); res.end(); }
+  }, async (siteUrl) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+    const d = makeUpdateDeps();
+    try {
+      const r = await installFromSiteFlow({
+        siteUrl, latest: '0.1.99', cur: '0.1.0', platform: 'darwin', arch: 'x64',
+        downloadsDir: dir, fetchImpl: fetchJsonInsecure, httpsGet: httpsGetInsecure,
+        showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+      });
+      assert.equal(r.ok, true, '流程应成功：' + JSON.stringify(r));
+      const out = path.join(dir, fileName);
+      assert.ok(fs.existsSync(out), '安装包应落盘');
+      assert.equal(crypto.createHash('sha256').update(fs.readFileSync(out)).digest('hex'), sha, '落盘内容应与清单一致');
+      assert.ok(d.boxes.some((b) => b.title === '更新已下载'), '应弹「更新已下载」');
+      assert.deepEqual(d.openPaths, [out], '应打开下载的安装包');
+      assert.equal(d.progress[0], 0.01, '开始下载时应起任务栏进度');
+      assert.equal(d.progress[d.progress.length - 1], -1, '结束后应清掉进度');
+      assert.deepEqual(d.opened, [], '成功路径不应打开下载页');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+await testAsync('★ installFromSiteFlow：sha256 不匹配 → 删除文件、弹「下载失败」、绝不打开安装包', async () => {
+  const payload = Buffer.from('tampered');
+  const fileName = 'mingdao-tcm-0.1.99-x64.dmg';
+  await withHttpsServer((req, res) => {
+    if (req.url === '/api/downloads') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.1.99', files: [{ name: fileName, sha256: 'f'.repeat(64) }] }));
+    } else if (req.url === `/downloads/${fileName}`) {
+      res.writeHead(200, { 'content-length': payload.length }); res.end(payload);
+    } else { res.writeHead(404); res.end(); }
+  }, async (siteUrl) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+    const d = makeUpdateDeps();
+    try {
+      const r = await installFromSiteFlow({
+        siteUrl, latest: '0.1.99', cur: '0.1.0', platform: 'darwin', arch: 'x64',
+        downloadsDir: dir, fetchImpl: fetchJsonInsecure, httpsGet: httpsGetInsecure,
+        showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+      });
+      assert.equal(r.ok, false, 'sha 不匹配必须失败');
+      assert.match(String(r.error || ''), /校验失败/, '错误应说明校验失败');
+      assert.ok(!fs.existsSync(path.join(dir, fileName)), '校验失败的文件必须删除');
+      const warn = d.boxes.find((b) => b.message === '下载失败');
+      assert.ok(warn && /校验失败/.test(String(warn.detail)), '应弹「下载失败」并说明原因');
+      assert.deepEqual(d.openPaths, [], '校验失败绝不能打开安装包');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+await testAsync('★ installFromSiteFlow：清单缺 sha256 → fail-closed（删除文件、拒绝安装）', async () => {
+  const fileName = 'mingdao-tcm-0.1.99-x64.dmg';
+  await withHttpsServer((req, res) => {
+    if (req.url === '/api/downloads') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.1.99', files: [{ name: fileName }] }));
+    } else if (req.url === `/downloads/${fileName}`) {
+      res.writeHead(200); res.end('no-hash-payload');
+    } else { res.writeHead(404); res.end(); }
+  }, async (siteUrl) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+    const d = makeUpdateDeps();
+    try {
+      const r = await installFromSiteFlow({
+        siteUrl, latest: '0.1.99', cur: '0.1.0', platform: 'darwin', arch: 'x64',
+        downloadsDir: dir, fetchImpl: fetchJsonInsecure, httpsGet: httpsGetInsecure,
+        showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+      });
+      assert.equal(r.ok, false);
+      assert.match(String(r.error || ''), /未提供 sha256/);
+      assert.ok(!fs.existsSync(path.join(dir, fileName)), '没有 sha256 的包必须删除');
+      assert.deepEqual(d.openPaths, [], '不能打开无校验的包');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+await testAsync('★ installFromSiteFlow：没有适配本机的包 → 给出提示，选「打开下载页」则打开站点', async () => {
+  await withHttpsServer((req, res) => {
+    if (req.url === '/api/downloads') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.1.99', files: [{ name: 'mingdao-tcm-0.1.99-sources.tar.gz', sha256: 'a'.repeat(64) }] }));
+    } else { res.writeHead(404); res.end(); }
+  }, async (siteUrl) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+    const d = makeUpdateDeps((opts) => (String(opts.message).includes('找不到适配本机') ? { response: 0 } : {}));
+    try {
+      const r = await installFromSiteFlow({
+        siteUrl, latest: '0.1.99', cur: '0.1.0', platform: 'darwin', arch: 'x64',
+        downloadsDir: dir, fetchImpl: fetchJsonInsecure, httpsGet: httpsGetInsecure,
+        showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+      });
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, 'no-artifact');
+      assert.ok(d.boxes.some((b) => /找不到适配本机/.test(String(b.message))), '应说明找不到适配本机的安装包');
+      assert.deepEqual(d.opened, [siteUrl + '/'], '选「打开下载页」应打开站点');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+await testAsync('★ installFromSiteFlow：取清单失败 → 不抛错、给提示（mj 回归的真执行版）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+  const d = makeUpdateDeps();
+  try {
+    const r = await installFromSiteFlow({
+      siteUrl: 'https://127.0.0.1:1', latest: '0.1.99', cur: '0.1.0', platform: 'darwin', arch: 'x64',
+      downloadsDir: dir,
+      fetchImpl: async () => { throw new Error('network down'); },
+      httpsGet: httpsGetInsecure,
+      showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, 'no-artifact');
+    assert.ok(d.boxes.some((b) => /找不到适配本机/.test(String(b.message))), '清单失败也应给用户反馈');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync('★ installFromSiteFlow：Linux deb → 弹「更新已就绪（deb 形态）」并引导 AppImage', async () => {
+  const payload = Buffer.from('fake-deb');
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const fileName = 'mingdao-tcm-0.1.99-amd64.deb';
+  await withHttpsServer((req, res) => {
+    if (req.url === '/api/downloads') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.1.99', files: [{ name: fileName, sha256: sha }] }));
+    } else if (req.url === `/downloads/${fileName}`) {
+      res.writeHead(200, { 'content-length': payload.length }); res.end(payload);
+    } else { res.writeHead(404); res.end(); }
+  }, async (siteUrl) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+    const d = makeUpdateDeps((opts) => (opts.title === '更新已就绪（deb 形态）' ? { response: 1 } : {}));
+    try {
+      const r = await installFromSiteFlow({
+        siteUrl, latest: '0.1.99', cur: '0.1.0', platform: 'linux', arch: 'x64', appImage: false,
+        downloadsDir: dir, fetchImpl: fetchJsonInsecure, httpsGet: httpsGetInsecure,
+        showBox: d.showBox, openExternal: d.openExternal, shell: d.shell, setProgressBar: d.setProgressBar,
+      });
+      assert.equal(r.ok, true);
+      assert.equal(r.action, 'deb');
+      assert.ok(d.boxes.some((b) => b.title === '更新已就绪（deb 形态）'), '应提示 deb 需权限并引导 AppImage');
+      assert.equal(d.openPaths[0], path.join(dir, fileName), '选「打开 deb 安装包」应打开文件');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+await testAsync('★ downloadInstallerFile：拒绝非 https 下载地址（M-2）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcm-upd-'));
+  try {
+    await assert.rejects(
+      () => downloadInstallerFile({ url: 'http://example.com/a.dmg', name: 'a.dmg', dir, expectedSha256: 'a'.repeat(64) }),
+      /拒绝非 https/,
+    );
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync('★ installHint：三个平台给出各自的下一步', async () => {
+  assert.match(installHint('/tmp/a.dmg', 'darwin'), /打开 dmg/);
+  assert.match(installHint('/tmp/a.exe', 'win32'), /启动安装程序/);
+  assert.match(installHint('/tmp/a.deb', 'linux'), /sudo dpkg -i/);
+  assert.match(installHint('/tmp/a.AppImage', 'linux'), /chmod \+x/);
 });
 
 console.log(`\n结果：通过 ${passed}，失败 ${failed}`);

@@ -15,7 +15,7 @@ import https from 'node:https';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { APP_NAME, resolveAppRoot, resolveKernelRoot, startApp, checkForUpdate, pickArtifact, pickSha256 } from './orchestrator.mjs';
+import { APP_NAME, resolveAppRoot, resolveKernelRoot, startApp, checkForUpdate, installFromSiteFlow } from './orchestrator.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -173,62 +173,7 @@ async function initAutoUpdate() {
  * @param {string} url @param {string} name @param {(pct:number)=>void} [onProgress]
  * @returns {Promise<string>} 落盘路径
  */
-function downloadInstaller(url, name, onProgress, expectedSha256) {
-  return new Promise((resolve, reject) => {
-    const dir = path.join(app.getPath('downloads'), APP_NAME.replace(/[^\w一-龥-]/g, ''));
-    fs.mkdirSync(dir, { recursive: true });
-    // M-2（审计 v0.1.42）：name 来自站点清单，虽与安装包同一信任域，但「能防就该防」——
-    // basename 挡 `../` 逃逸，再剥掉白名单外的字符（保留字母数字、点、连字符、中文）。
-    const safeName = path.basename(String(name || '')).replace(/[^\w.\u4e00-\u9fa5-]/g, '');
-    if (!safeName) { reject(new Error('安装包文件名非法，拒绝下载')); return; }
-    const dest = path.join(dir, safeName);
-    const file = fs.createWriteStream(dest);
-    const get = (u, depth = 0) => {
-      if (depth > 5) { reject(new Error('重定向过多')); return; }
-      // M-2：强制 https —— 安装包走明文 http 时，MITM 可无限重放/篡改；sha256 兜底的是
-      // 内容完整性，不是传输机密性。在源头就拒绝。
-      if (!u.startsWith('https:')) { reject(new Error('拒绝非 https 的下载地址：' + u)); return; }
-      const req = https.get(u, { headers: { 'User-Agent': 'MingDaoTCM-Desktop' } }, (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          res.resume();
-          get(new URL(res.headers.location, u).toString(), depth + 1);
-          return;
-        }
-        if (res.statusCode !== 200) { reject(new Error('HTTP ' + res.statusCode)); return; }
-        const total = Number(res.headers['content-length'] || 0);
-        let got = 0;
-        res.on('data', (c) => {
-          got += c.length;
-          if (total && onProgress) onProgress(Math.floor((got / total) * 100));
-        });
-        res.pipe(file);
-        file.on('finish', () => file.close(() => {
-          // C-3（审计 v0.1.40）：下载完**先校验 sha256 再交给安装程序**。
-          // 原实现下完直接 shell.openPath 执行 ✗ —— 而这一版把下载链路从"单站"扩成了
-          // "OSS + 香港 302 + 深圳 302" 三个节点，任何一环被篡改都会被执行 ✗。
-          // 清单（/api/downloads）里本来就有 sha256，只是以前没用上。
-          try {
-            const want = String(expectedSha256 || '').trim().toLowerCase();
-            if (!want) { try { fs.unlinkSync(dest); } catch { /* 忽略 */ } reject(new Error('清单未提供 sha256，拒绝安装（fail-closed）')); return; }
-            const got = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
-            if (got !== want) {
-              try { fs.unlinkSync(dest); } catch { /* 忽略 */ }
-              reject(new Error(`安装包校验失败：期望 ${want.slice(0, 16)}…，实际 ${got.slice(0, 16)}…（已删除，未执行）`));
-              return;
-            }
-            console.log('[update] sha256 校验通过 ' + got.slice(0, 16) + '…');
-            resolve(dest);
-          } catch (/** @type {any} */ e) { reject(e); }
-        }));
-      });
-      req.on('error', reject);
-      req.setTimeout(30000, () => req.destroy(new Error('下载超时')));
-    };
-    get(url);
-  });
-}
 
-/** 按平台给一句"下一步怎么做"——安装方式各平台不同，含糊其辞等于没帮上忙 */
 /** 更新安装期间置 true：此时关闭窗口/退出都按"正在安装"处理，不再拦 */
 let quittingForUpdate = false;
 
@@ -244,85 +189,31 @@ function hardQuitForUpdate(delayMs = 8000) {
   setTimeout(() => { try { app.exit(0); } catch { /* 忽略 */ } }, delayMs).unref?.();
 }
 
-function installHint(dest) {
-  if (process.platform === 'darwin') return `已下载到：\n${dest}\n\n将打开 dmg，把「明道中医」拖进「应用程序」覆盖旧版即可。`;
-  if (process.platform === 'win32') return `已下载到：\n${dest}\n\n将启动安装程序，按提示完成后重启应用。`;
-  return `已下载到：\n${dest}\n\n${
-    dest.endsWith('.deb') ? '安装：sudo dpkg -i ' + dest : '赋予执行权限后运行：chmod +x ' + dest}`;
-}
 
 /** 统一的对话框入口（win 可能已销毁 → 一律 catch，绝不让弹窗把流程带崩） */
 const showBox = (/** @type {any} */ opts) => dialog.showMessageBox(win ?? undefined, opts).catch(() => ({}));
 
-/** 站点兜底路径：挑包 → 下载 → 打开安装程序（**只有这一处实现**）。
- *  两条路都用它：手动「检查更新」发现新版；以及 **Linux/deb** —— electron-updater
- *  在 deb 形态下 autoDownload=false（AppImage 差分下载强依赖 APPIMAGE 变量），
- *  所以 `update-available` 之后**什么都不会发生**：用户实测"Windows/macOS 能自动更新、
+/** 站点兜底路径：挑包 → 下载 → 校验 → 打开安装程序（流程在 orchestrator.installFromSiteFlow，
+ *  纯 Node、可测；2026-11 的 `mj is not defined` 事故就是埋在壳里测不到才在真机炸的）。
+ *  这里只负责注入 Electron 的依赖（弹窗 / 打开文件 / 任务栏进度 / 下载目录）。
+ *  两条路都用它：手动「检查更新」发现新版；以及 Linux/deb —— electron-updater 在 deb 形态下
+ *  autoDownload=false，所以 update-available 之后什么都不发生 —— 用户实测"Windows/macOS 能自动更新、
  *  Linux 不能"就是这个。deb 走这里下载并打开系统安装器（装 deb 要提权，做不到全静默，
  *  但"点一下就装"和"自己去网页找"是两回事）。 */
-
 async function installFromSite(/** @type {string} */ latest, /** @type {string} */ cur) {
-  let name = '';
-  // S-1（审计 v0.1.42）：`mj` 必须是**函数级**变量，不能是第一个 try 块里的 `const`。
-  // 否则第二个 try 块引用它 → ReferenceError: mj is not defined → 更新功能在真机崩溃。
-  let mj = null;
-  try {
-    const mres = await fetch(`${SITE_URL}/api/downloads`, { cache: 'no-store' });
-    mj = await mres.json();
-    name = pickArtifact(mj?.files || [], process.platform, process.arch, { appImage: !!process.env.APPIMAGE });
-  } catch (/** @type {any} */ e) { console.warn('[update] 取清单失败：' + (e?.message || e)); }
-  if (!name) {
-    const x = await showBox({
-      type: 'warning', title: '检查更新',
-      message: `站点上找不到适配本机（${process.platform}/${process.arch}）的安装包`,
-      detail: `可以手动打开下载页选择：${SITE_URL}/`,
-      buttons: ['打开下载页', '知道了'], defaultId: 0, cancelId: 1,
-    });
-    if (x?.response === 0) openExternal(`${SITE_URL}/`);
-    return;
-  }
-  try {
-    win?.setProgressBar(0.01);
-    // C-3：把清单里该文件的 sha256 一起传下去，下载完先校验再交给安装程序。
-    const expectSha = pickSha256(mj?.files, name);
-    const dest = await downloadInstaller(`${SITE_URL}/downloads/${encodeURIComponent(name)}`, name,
-      (pct) => { try { win?.setProgressBar(pct / 100); } catch { /* 忽略 */ } }, expectSha);
-    win?.setProgressBar(-1);
-    await showBox({ type: 'info', title: '更新已下载', message: `v${latest} 已下载完成`, detail: installHint(dest) });
-    // Linux/deb：**deb 形态无法免密码自动更新**（装到 /opt 要提权）。
-    // 上游 MingDao Harness 同样是这个结论：deb 只提示去官网下载。
-    // 真正「下载后重启即更新、无需密码」的是 **AppImage 形态**（electron-updater 就地换包）。
-    // 所以这里不弹提权，而是明确引导换成 AppImage（换一次，之后永久免密码）。
-    if (process.platform === 'linux' && /\.deb$/i.test(dest)) {
-      const x = await showBox({
-        type: 'info', title: '更新已就绪（deb 形态）',
-        message: `v${latest} 已下载，但 deb 安装包需要系统权限才能装`,
-        detail: [
-          'deb 形态无法做到「下载后重启即更新、无需密码」——安装到 /opt 必须提权，这是安装形态决定的。',
-          '',
-          '上游 MingDao Harness 桌面版的做法相同：deb 只提示到官网下载。',
-          '',
-          '免密码自动更新的唯一形态是 AppImage：应用放在你自己的目录里，更新时就地替换，重启即新版。',
-          '建议现在换成 AppImage（只需换这一次），之后的更新都不再需要密码。',
-        ].join('\n'),
-        buttons: ['下载 AppImage', '打开 deb 安装包', '稍后'], defaultId: 0, cancelId: 2,
-      });
-      if (x?.response === 0) openExternal(`${SITE_URL}/`);
-      else if (x?.response === 1) { try { await shell.openPath(dest); } catch { /* 忽略 */ } }
-      return;
-    }
-    const err = await shell.openPath(dest);
-    if (err) { console.warn('[update] 打开安装包失败：' + err); openExternal(`${SITE_URL}/`); }
-  } catch (/** @type {any} */ e) {
-    win?.setProgressBar(-1);
-    console.warn('[update] 下载失败：' + (e?.message || e));
-    const x = await showBox({
-      type: 'warning', title: '检查更新', message: '下载失败',
-      detail: `原因：${e?.message || e}\n也可以手动打开下载页：${SITE_URL}/`,
-      buttons: ['打开下载页', '知道了'], defaultId: 0, cancelId: 1,
-    });
-    if (x?.response === 0) openExternal(`${SITE_URL}/`);
-  }
+  return installFromSiteFlow({
+    siteUrl: SITE_URL,
+    latest,
+    cur,
+    platform: process.platform,
+    arch: process.arch,
+    appImage: !!process.env.APPIMAGE,
+    downloadsDir: path.join(app.getPath('downloads'), APP_NAME.replace(/[^\w一-龥-]/g, '')),
+    showBox,
+    openExternal,
+    shell,
+    setProgressBar: (pct) => { try { win?.setProgressBar(pct); } catch { /* 忽略 */ } },
+  });
 }
 
 /**

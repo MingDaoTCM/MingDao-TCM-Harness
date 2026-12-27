@@ -30,3 +30,8 @@ tools/tcm-ui/desktop/dist/
 *.swp
 .idea/
 .vscode/
+
+# 更新流程冒烟测试用的自签证书（CN=localhost，仅测试用，绝非任何线上密钥）；
+# 显式例外，否则会命中上面的 *.pem 规则 → CI 里测试找不到证书。
+!tools/tcm-ui/test/fixtures/test-cert.pem
+!tools/tcm-ui/test/fixtures/test-key.pem
